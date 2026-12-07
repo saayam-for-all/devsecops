@@ -16,3 +16,20 @@ yarn-error.log*
 # OS junk
 .DS_Store
 Thumbs.db
+
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# AWS SAM build output
+.aws-sam/
+samconfig.toml
+
+# IDE
+.vscode/

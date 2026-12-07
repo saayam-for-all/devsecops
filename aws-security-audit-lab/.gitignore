@@ -1,0 +1,3 @@
+# Local audit output contains account metadata - never commit it
+reports/
+.aws-sam/

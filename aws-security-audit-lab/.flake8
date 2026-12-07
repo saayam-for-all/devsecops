@@ -1,0 +1,4 @@
+[flake8]
+# Used when flake8 runs from this folder. CI also runs flake8 from the
+# repo root with default settings, so keep the default 79-column limit.
+exclude = .git,__pycache__,.venv,venv,.aws-sam,reports
