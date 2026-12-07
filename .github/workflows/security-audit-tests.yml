@@ -1,0 +1,58 @@
+name: Security audit - tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'aws-security-audit-lab/**'
+      - '.github/workflows/security-audit-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'aws-security-audit-lab/**'
+      - '.github/workflows/security-audit-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aws-security-audit-lab
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python (matches the Lambda runtime)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: aws-security-audit-lab/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt aws-sam-cli
+
+      - name: Lint Python (flake8)
+        run: flake8 .
+
+      - name: Unit, contract and moto end-to-end tests (no AWS credentials)
+        run: python -m pytest -q
+
+      - name: Lint SAM template (cfn-lint)
+        run: cfn-lint --regions us-east-1 -- infra/template.yaml
+
+      - name: Validate and build the SAM application
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+          SAM_CLI_TELEMETRY: '0'
+        run: |
+          sam validate --lint --template-file infra/template.yaml
+          sam build --template-file infra/template.yaml
+
+      - name: Smoke-test the built Lambda package against moto
+        run: >-
+          python scripts/smoke_test_package.py
+          .aws-sam/build/DailySecurityAuditFunction
