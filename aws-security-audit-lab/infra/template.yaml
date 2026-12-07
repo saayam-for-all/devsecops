@@ -1,0 +1,812 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Saayam issue #32 - read-only daily AWS security audit (Lambda +
+  EventBridge), findings stored in S3 as JSON Lines, catalogued in Glue
+  with partition projection, queryable in Athena, SNS summary alerts.
+  Can reuse an existing report bucket and SNS topic instead of creating
+  new ones.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Schedule and scope}
+        Parameters:
+          - ScheduleExpression
+          - ScheduleState
+          - AuditServices
+          - AuditRegions
+          - UnusedAfterDays
+          - MaxKeyAgeDays
+      - Label: {default: Storage (leave ExistingReportBucketName empty to create a bucket)}
+        Parameters:
+          - ExistingReportBucketName
+          - ReportPrefix
+          - ReportRetentionDays
+          - ReportKmsKeyArn
+      - Label: {default: Alerts (leave ExistingAlertTopicArn empty to create a topic)}
+        Parameters:
+          - ExistingAlertTopicArn
+          - AlertEmail
+          - EncryptAlertTopic
+      - Label: {default: Glue and Athena}
+        Parameters:
+          - GlueDatabaseName
+          - CreateGlueDatabase
+          - GlueTablePrefix
+          - EnableGlueCrawler
+
+Parameters:
+  ScheduleExpression:
+    Type: String
+    Default: cron(0 12 * * ? *)
+    Description: >-
+      EventBridge schedule (UTC). Default matches the team's existing
+      DailySecurityAuditTrigger (12:00 UTC = 07:00 EST / 04:00 PST).
+  ScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Set DISABLED to deploy without running on a schedule.
+  AuditServices:
+    Type: String
+    Default: s3,iam,ec2,rds,lambda
+    AllowedPattern: '^(s3|iam|ec2|rds|lambda)(,(s3|iam|ec2|rds|lambda))*$'
+    Description: Comma-separated services to audit (no spaces).
+  AuditRegions:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([a-z]{2}(-[a-z]+)+-[0-9])?(,[a-z]{2}(-[a-z]+)+-[0-9])*$'
+    Description: >-
+      Comma-separated regions for EC2/RDS/Lambda checks (no spaces), for
+      example us-east-1,us-west-2. Empty = the stack's region only. S3 and
+      IAM are always account-wide.
+  UnusedAfterDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    Description: Days without use before an active IAM access key is flagged.
+  MaxKeyAgeDays:
+    Type: Number
+    Default: 90
+    MinValue: 0
+    Description: Flag active access keys older than this; 0 disables the check.
+  ExistingReportBucketName:
+    Type: String
+    Default: ''
+    Description: >-
+      Name of an existing bucket for reports (for example the team's
+      private bucket). Leave empty to create a new private bucket.
+  ReportPrefix:
+    Type: String
+    Default: security-audit/
+    AllowedPattern: '^([A-Za-z0-9_.-]+/)*$'
+    Description: Key prefix for all audit objects; empty or ending in "/".
+  ReportRetentionDays:
+    Type: Number
+    Default: 365
+    MinValue: 1
+    Description: Expire audit objects after this many days (created bucket only).
+  ReportKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional KMS key ARN for SSE-KMS on report objects. Empty = SSE-S3
+      (AES256), which has no extra cost.
+  ExistingAlertTopicArn:
+    Type: String
+    Default: ''
+    Description: >-
+      ARN of an existing SNS topic (for example SecurityAuditAlerts).
+      Leave empty to create a new topic.
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email to subscribe (AWS sends a confirmation email).
+  EncryptAlertTopic:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Encrypt a newly created SNS topic with a dedicated KMS key (about
+      USD 1/month). A customer managed key is required because CloudWatch
+      alarms cannot publish to topics using the AWS managed SNS key.
+  GlueDatabaseName:
+    Type: String
+    Default: security_audit_findings_db
+    AllowedPattern: '^[a-z0-9_]{1,255}$'
+    Description: Glue database for the findings and runs tables.
+  CreateGlueDatabase:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Set false to add tables to an existing Glue database.
+  GlueTablePrefix:
+    Type: String
+    Default: security_audit_
+    AllowedPattern: '^[a-z0-9_]{0,200}$'
+    Description: Prefix for table names, to avoid clashing with crawler tables.
+  EnableGlueCrawler:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create a Glue crawler that registers new partitions in the tables.
+      Not needed with partition projection (the default); enable only if
+      other tools read partitions from the Glue catalog. About USD 0.07
+      per run.
+
+Conditions:
+  CreateBucket: !Equals [!Ref ExistingReportBucketName, '']
+  CreateTopic: !Equals [!Ref ExistingAlertTopicArn, '']
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+  CreateGlueDb: !Equals [!Ref CreateGlueDatabase, 'true']
+  CreateCrawler: !Equals [!Ref EnableGlueCrawler, 'true']
+  HasAuditRegions: !Not [!Equals [!Ref AuditRegions, '']]
+  HasReportKmsKey: !Not [!Equals [!Ref ReportKmsKeyArn, '']]
+  EncryptNewTopic: !And
+    - !Condition CreateTopic
+    - !Equals [!Ref EncryptAlertTopic, 'true']
+
+Resources:
+  # ---------------------------------------------------------------- storage
+  AuditReportBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireAuditObjects
+            Status: Enabled
+            Prefix: !Ref ReportPrefix
+            ExpirationInDays: !Ref ReportRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: ExpireAthenaResults
+            Status: Enabled
+            Prefix: !Sub '${ReportPrefix}athena-results/'
+            ExpirationInDays: 30
+
+  AuditReportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateBucket
+    Properties:
+      Bucket: !Ref AuditReportBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt AuditReportBucket.Arn
+              - !Sub '${AuditReportBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # ----------------------------------------------------------------- alerts
+  AlertTopicKey:
+    Type: AWS::KMS::Key
+    Condition: EncryptNewTopic
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Encrypts the security audit SNS topic (saayam issue 32).
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: kms:*
+            Resource: '*'
+          - Sid: AllowCloudWatchAlarmsToPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  AuditFindingsTopic:
+    Type: AWS::SNS::Topic
+    Condition: CreateTopic
+    Properties:
+      DisplayName: AWS Security Audit Findings
+      KmsMasterKeyId: !If
+        - EncryptNewTopic
+        - !Ref AlertTopicKey
+        - !Ref AWS::NoValue
+
+  AuditFindingsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: CreateTopic
+    Properties:
+      Topics:
+        - !Ref AuditFindingsTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAuditLambdaPublish
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt AuditLambdaRole.Arn
+            Action: sns:Publish
+            Resource: !Ref AuditFindingsTopic
+          - Sid: AllowCloudWatchAlarmPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AuditFindingsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: sns:Publish
+            Resource: !Ref AuditFindingsTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  AuditAlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+      TopicArn: !If
+        - CreateTopic
+        - !Ref AuditFindingsTopic
+        - !Ref ExistingAlertTopicArn
+
+  # ----------------------------------------------------------------- lambda
+  AuditLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-DailySecurityAudit'
+      RetentionInDays: 30
+
+  AuditLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadOnlySecurityAudit
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: S3ReadAudit
+                Effect: Allow
+                Action:
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketLocation
+                  - s3:GetBucketPublicAccessBlock
+                  - s3:GetEncryptionConfiguration
+                  - s3:GetBucketPolicyStatus
+                Resource: '*'
+              - Sid: IAMReadAudit
+                Effect: Allow
+                Action:
+                  - iam:ListUsers
+                  - iam:ListAccessKeys
+                  - iam:GetAccessKeyLastUsed
+                  - iam:GetAccountSummary
+                  - iam:GetLoginProfile
+                  - iam:ListMFADevices
+                Resource: '*'
+              - Sid: EC2ReadAudit
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVolumes
+                  - ec2:GetEbsEncryptionByDefault
+                Resource: '*'
+              - Sid: RDSReadAudit
+                Effect: Allow
+                Action:
+                  - rds:DescribeDBInstances
+                Resource: '*'
+              - Sid: LambdaReadAudit
+                Effect: Allow
+                Action:
+                  - lambda:ListFunctions
+                  - lambda:GetPolicy
+                Resource: '*'
+        - PolicyName: WriteAuditOutputs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: StoreReportsUnderPrefixOnly
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bucket}/${ReportPrefix}*'
+                  - Bucket: !If
+                      - CreateBucket
+                      - !Ref AuditReportBucket
+                      - !Ref ExistingReportBucketName
+              - Sid: PublishFindingsSummary
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !If
+                  - CreateTopic
+                  - !Ref AuditFindingsTopic
+                  - !Ref ExistingAlertTopicArn
+              - Sid: WriteLambdaLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub '${AuditLogGroup.Arn}'
+        - !If
+          - EncryptNewTopic
+          - PolicyName: UseAlertTopicKey
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: PublishToEncryptedTopic
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                    - kms:GenerateDataKey*
+                  Resource: !GetAtt AlertTopicKey.Arn
+          - !Ref AWS::NoValue
+        - !If
+          - HasReportKmsKey
+          - PolicyName: UseReportKey
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: EncryptReportObjects
+                  Effect: Allow
+                  Action:
+                    - kms:Encrypt
+                    - kms:GenerateDataKey*
+                  Resource: !Ref ReportKmsKeyArn
+          - !Ref AWS::NoValue
+
+  DailySecurityAuditFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: AuditLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-DailySecurityAudit'
+      Description: Read-only daily AWS security audit (saayam issue 32).
+      CodeUri: ../src/
+      Handler: aws_audit.handler.lambda_handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      MemorySize: 256
+      Timeout: 900
+      Role: !GetAtt AuditLambdaRole.Arn
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+      Environment:
+        Variables:
+          AUDIT_REGION: !Ref AWS::Region
+          AUDIT_REGIONS: !If
+            - HasAuditRegions
+            - !Ref AuditRegions
+            - !Ref AWS::Region
+          AUDIT_SERVICES: !Ref AuditServices
+          UNUSED_AFTER_DAYS: !Ref UnusedAfterDays
+          MAX_KEY_AGE_DAYS: !Ref MaxKeyAgeDays
+          REPORT_BUCKET: !If
+            - CreateBucket
+            - !Ref AuditReportBucket
+            - !Ref ExistingReportBucketName
+          REPORT_PREFIX: !Ref ReportPrefix
+          REPORT_KMS_KEY_ARN: !Ref ReportKmsKeyArn
+          LOG_LEVEL: INFO
+          SNS_TOPIC_ARN: !If
+            - CreateTopic
+            - !Ref AuditFindingsTopic
+            - !Ref ExistingAlertTopicArn
+
+  DailyAuditSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Runs the read-only AWS security audit (saayam issue 32).
+      ScheduleExpression: !Ref ScheduleExpression
+      State: !Ref ScheduleState
+      Targets:
+        - Arn: !GetAtt DailySecurityAuditFunction.Arn
+          Id: DailySecurityAuditTarget
+
+  AllowEventBridgeInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DailySecurityAuditFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailyAuditSchedule.Arn
+
+  AuditFunctionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        The daily security audit Lambda failed (no report was produced).
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DailySecurityAuditFunction
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !If
+          - CreateTopic
+          - !Ref AuditFindingsTopic
+          - !Ref ExistingAlertTopicArn
+
+  # ---------------------------------------------------------- glue / athena
+  AuditGlueDatabase:
+    Type: AWS::Glue::Database
+    Condition: CreateGlueDb
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref GlueDatabaseName
+        Description: Saayam daily security audit findings (issue 32).
+
+  FindingsTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !If
+        - CreateGlueDb
+        - !Ref AuditGlueDatabase
+        - !Ref GlueDatabaseName
+      TableInput:
+        Name: !Sub '${GlueTablePrefix}findings'
+        Description: One row per finding per audit run (JSON Lines).
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: json
+          projection.enabled: 'true'
+          projection.dt.type: date
+          projection.dt.format: yyyy-MM-dd
+          projection.dt.range: '2026-01-01,NOW'
+          projection.dt.interval: '1'
+          projection.dt.interval.unit: DAYS
+          storage.location.template: !Sub
+            - 's3://${Bucket}/${ReportPrefix}findings/dt=${!dt}/'
+            - Bucket: !If
+                - CreateBucket
+                - !Ref AuditReportBucket
+                - !Ref ExistingReportBucketName
+        PartitionKeys:
+          - {Name: dt, Type: string}
+        StorageDescriptor:
+          Location: !Sub
+            - 's3://${Bucket}/${ReportPrefix}findings/'
+            - Bucket: !If
+                - CreateBucket
+                - !Ref AuditReportBucket
+                - !Ref ExistingReportBucketName
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: >-
+            org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+          Columns:
+            - {Name: run_id, Type: string}
+            - {Name: generated_at, Type: string}
+            - {Name: account_id, Type: string}
+            - {Name: region, Type: string}
+            - {Name: finding_id, Type: string}
+            - {Name: service, Type: string}
+            - {Name: resource, Type: string}
+            - {Name: check, Type: string}
+            - {Name: severity, Type: string}
+            - {Name: status, Type: string}
+            - {Name: message, Type: string}
+            - {Name: recommendation, Type: string}
+            - {Name: evidence_json, Type: string}
+
+  RunsTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !If
+        - CreateGlueDb
+        - !Ref AuditGlueDatabase
+        - !Ref GlueDatabaseName
+      TableInput:
+        Name: !Sub '${GlueTablePrefix}runs'
+        Description: One row per audit run, including runs with no findings.
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: json
+          projection.enabled: 'true'
+          projection.dt.type: date
+          projection.dt.format: yyyy-MM-dd
+          projection.dt.range: '2026-01-01,NOW'
+          projection.dt.interval: '1'
+          projection.dt.interval.unit: DAYS
+          storage.location.template: !Sub
+            - 's3://${Bucket}/${ReportPrefix}runs/dt=${!dt}/'
+            - Bucket: !If
+                - CreateBucket
+                - !Ref AuditReportBucket
+                - !Ref ExistingReportBucketName
+        PartitionKeys:
+          - {Name: dt, Type: string}
+        StorageDescriptor:
+          Location: !Sub
+            - 's3://${Bucket}/${ReportPrefix}runs/'
+            - Bucket: !If
+                - CreateBucket
+                - !Ref AuditReportBucket
+                - !Ref ExistingReportBucketName
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: >-
+            org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+          Columns:
+            - {Name: run_id, Type: string}
+            - {Name: generated_at, Type: string}
+            - {Name: account_id, Type: string}
+            - {Name: region, Type: string}
+            - {Name: regions_scanned, Type: string}
+            - {Name: services_audited, Type: string}
+            - {Name: total_findings, Type: int}
+            - {Name: critical, Type: int}
+            - {Name: high, Type: int}
+            - {Name: medium, Type: int}
+            - {Name: low, Type: int}
+            - {Name: errors, Type: int}
+            - {Name: report_key, Type: string}
+
+  GlueCrawlerRole:
+    Type: AWS::IAM::Role
+    Condition: CreateCrawler
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSGlueServiceRole'
+      Policies:
+        - PolicyName: ReadAuditOutputsOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadFindingsAndRuns
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub
+                    - 'arn:${AWS::Partition}:s3:::${Bucket}/${ReportPrefix}findings/*'
+                    - Bucket: !If
+                        - CreateBucket
+                        - !Ref AuditReportBucket
+                        - !Ref ExistingReportBucketName
+                  - !Sub
+                    - 'arn:${AWS::Partition}:s3:::${Bucket}/${ReportPrefix}runs/*'
+                    - Bucket: !If
+                        - CreateBucket
+                        - !Ref AuditReportBucket
+                        - !Ref ExistingReportBucketName
+              - Sid: ListAuditPrefixOnly
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bucket}'
+                  - Bucket: !If
+                      - CreateBucket
+                      - !Ref AuditReportBucket
+                      - !Ref ExistingReportBucketName
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - !Sub '${ReportPrefix}findings*'
+                      - !Sub '${ReportPrefix}runs*'
+
+  AuditPartitionCrawler:
+    Type: AWS::Glue::Crawler
+    Condition: CreateCrawler
+    Properties:
+      Description: >-
+        Registers new dt= partitions for the audit tables. Never changes
+        the table schema (defined in this template).
+      Role: !GetAtt GlueCrawlerRole.Arn
+      DatabaseName: !Ref GlueDatabaseName
+      Schedule:
+        ScheduleExpression: cron(30 13 * * ? *)
+      Targets:
+        CatalogTargets:
+          - DatabaseName: !Ref GlueDatabaseName
+            Tables:
+              - !Ref FindingsTable
+              - !Ref RunsTable
+      SchemaChangePolicy:
+        UpdateBehavior: LOG
+        DeleteBehavior: LOG
+      Configuration: >-
+        {"Version":1.0,"CrawlerOutput":{"Partitions":{"AddOrUpdateBehavior":"InheritFromTable"}}}
+
+  AuditAthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-security-audit'
+      Description: Queries over the daily security audit findings.
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: false
+        BytesScannedCutoffPerQuery: 1073741824
+        ResultConfiguration:
+          OutputLocation: !Sub
+            - 's3://${Bucket}/${ReportPrefix}athena-results/'
+            - Bucket: !If
+                - CreateBucket
+                - !Ref AuditReportBucket
+                - !Ref ExistingReportBucketName
+          EncryptionConfiguration:
+            EncryptionOption: SSE_S3
+
+  LatestRunFindingsQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: security-audit-latest-run-findings
+      Description: All findings from the most recent audit run.
+      WorkGroup: !Ref AuditAthenaWorkGroup
+      Database: !Ref GlueDatabaseName
+      QueryString: !Sub |
+        SELECT severity, status, service, "check", resource, message
+        FROM ${GlueTablePrefix}findings
+        WHERE dt >= date_format(current_date - interval '7' day, '%Y-%m-%d')
+          AND run_id = (
+            SELECT max(run_id) FROM ${GlueTablePrefix}runs
+            WHERE dt >= date_format(current_date - interval '7' day,
+                                    '%Y-%m-%d'))
+        ORDER BY CASE severity WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2
+                 WHEN 'MEDIUM' THEN 3 ELSE 4 END, service, resource;
+
+  DailyTrendQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: security-audit-30-day-trend
+      Description: Finding counts per run for the last 30 days.
+      WorkGroup: !Ref AuditAthenaWorkGroup
+      Database: !Ref GlueDatabaseName
+      QueryString: !Sub |
+        SELECT dt, run_id, total_findings, critical, high, medium, errors
+        FROM ${GlueTablePrefix}runs
+        WHERE dt >= date_format(current_date - interval '30' day, '%Y-%m-%d')
+        ORDER BY run_id;
+
+  PersistentFindingsQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: security-audit-persistent-findings
+      Description: Findings that appeared on several days in the last 14.
+      WorkGroup: !Ref AuditAthenaWorkGroup
+      Database: !Ref GlueDatabaseName
+      QueryString: !Sub |
+        SELECT service, "check", resource, severity,
+               count(DISTINCT dt) AS days_seen, max(dt) AS last_seen
+        FROM ${GlueTablePrefix}findings
+        WHERE dt >= date_format(current_date - interval '14' day, '%Y-%m-%d')
+          AND status <> 'ERROR'
+        GROUP BY service, "check", resource, severity
+        HAVING count(DISTINCT dt) >= 3
+        ORDER BY days_seen DESC, severity;
+
+  NewFindingsQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: security-audit-new-findings
+      Description: Findings seen today that were not seen in the prior 7 days.
+      WorkGroup: !Ref AuditAthenaWorkGroup
+      Database: !Ref GlueDatabaseName
+      QueryString: !Sub |
+        SELECT DISTINCT t.severity, t.service, t."check", t.region,
+               t.resource, t.finding_id
+        FROM ${GlueTablePrefix}findings t
+        WHERE t.dt = date_format(current_date, '%Y-%m-%d')
+          AND t.status <> 'ERROR'
+          AND t.finding_id NOT IN (
+            SELECT p.finding_id FROM ${GlueTablePrefix}findings p
+            WHERE p.dt BETWEEN
+                date_format(current_date - interval '7' day, '%Y-%m-%d')
+              AND date_format(current_date - interval '1' day, '%Y-%m-%d')
+              AND p.finding_id IS NOT NULL)
+        ORDER BY t.severity, t.service;
+
+  FindingsByServiceRegionQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: security-audit-findings-by-service-region
+      Description: Latest-day finding counts by service, region and severity.
+      WorkGroup: !Ref AuditAthenaWorkGroup
+      Database: !Ref GlueDatabaseName
+      QueryString: !Sub |
+        SELECT service, region, severity, count(*) AS findings
+        FROM ${GlueTablePrefix}findings
+        WHERE dt = (SELECT max(dt) FROM ${GlueTablePrefix}runs
+                    WHERE dt >= date_format(current_date - interval '7' day,
+                                            '%Y-%m-%d'))
+        GROUP BY service, region, severity
+        ORDER BY findings DESC;
+
+Outputs:
+  AuditFunctionName:
+    Description: Audit Lambda function name.
+    Value: !Ref DailySecurityAuditFunction
+  ReportBucketName:
+    Description: Bucket holding reports, findings, and runs.
+    Value: !If
+      - CreateBucket
+      - !Ref AuditReportBucket
+      - !Ref ExistingReportBucketName
+  ReportPrefix:
+    Description: Key prefix for all audit objects.
+    Value: !Ref ReportPrefix
+  AlertTopicArn:
+    Description: SNS topic that receives summary alerts.
+    Value: !If
+      - CreateTopic
+      - !Ref AuditFindingsTopic
+      - !Ref ExistingAlertTopicArn
+  GlueDatabase:
+    Description: Glue database with the findings and runs tables.
+    Value: !Ref GlueDatabaseName
+  AthenaWorkGroup:
+    Description: Athena workgroup with saved queries.
+    Value: !Ref AuditAthenaWorkGroup
+  DailyScheduleArn:
+    Description: EventBridge schedule rule ARN.
+    Value: !GetAtt DailyAuditSchedule.Arn
+  FindingsTableName:
+    Description: Glue/Athena table with one row per finding.
+    Value: !Ref FindingsTable
+  RunsTableName:
+    Description: Glue/Athena table with one row per audit run.
+    Value: !Ref RunsTable
