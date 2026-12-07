@@ -96,7 +96,8 @@ Mode B checks:
   `kms:Decrypt` on that key. Add it to the key policy or use Mode A.
 - Lifecycle expiry only applies to a bucket the stack creates.
 
-Always deploy with `ScheduleState=DISABLED` first. `--resolve-s3` creates
+`ScheduleState` defaults to `DISABLED`; keep it that way for the first
+deployment. `--resolve-s3` creates
 a SAM-managed artifact bucket (`aws-sam-cli-managed-default-*`); pass
 `--s3-bucket <name>` to use an approved one instead.
 
@@ -114,7 +115,10 @@ Then in Athena, select the `saayam-security-audit-security-audit`
 workgroup and run the saved query `security-audit-latest-run-findings`.
 Compare the counts with the local scan from step 2.
 
-## 5. Turn on the schedule and retire duplicates
+## 5. Turn on the schedule (separate approval) and retire duplicates
+
+Only after the issue owner approves the cut-over (see
+`DEPLOYMENT-PLAN.md`):
 
 ```powershell
 sam deploy ... --parameter-overrides ScheduleState=ENABLED ...

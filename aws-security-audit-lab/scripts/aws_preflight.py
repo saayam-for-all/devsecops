@@ -127,26 +127,96 @@ def principal_for_simulation(caller_arn: str) -> str:
     return f"arn:{parts[1]}:iam::{parts[4]}:role/{path}{role_name}"
 
 
-def simulate(iam: Any, principal: str, actions: list[str]) -> dict[str, Any]:
+MFA_CONTEXT = [
+    {
+        "ContextKeyName": "aws:MultiFactorAuthPresent",
+        "ContextKeyValues": ["true"],
+        "ContextKeyType": "boolean",
+    },
+    {
+        "ContextKeyName": "aws:MultiFactorAuthAge",
+        "ContextKeyValues": ["60"],
+        "ContextKeyType": "numeric",
+    },
+]
+
+# Actions that a "found" or "not_found" result proves were allowed for
+# the caller during this run (an AccessDenied would have been "error").
+OBSERVED_ACTIONS = {
+    "lambda_function": ["lambda:GetFunctionConfiguration"],
+    "audit_related_functions": ["lambda:ListFunctions"],
+    "iam_policy": ["iam:ListPolicies"],
+    "stack": ["cloudformation:DescribeStacks"],
+    "audit_related_stacks": ["cloudformation:ListStacks"],
+}
+
+
+def simulate(
+    iam: Any,
+    principal: str,
+    actions: list[str],
+    context: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Simulate identity policies; report why each action is denied.
+
+    The simulation does not see SCPs or resource policies, and conditions
+    whose context keys are not supplied (MFA, source IP, tags) evaluate as
+    not matched, so an implicitDeny with missing_context is not proof that
+    the real call fails.
+    """
+    kwargs: dict[str, Any] = {
+        "PolicySourceArn": principal,
+        "ActionNames": actions,
+    }
+    if context:
+        kwargs["ContextEntries"] = context
     try:
         results = []
         paginator = iam.get_paginator("simulate_principal_policy")
-        for page in paginator.paginate(
-            PolicySourceArn=principal, ActionNames=actions
-        ):
+        for page in paginator.paginate(**kwargs):
             results.extend(page.get("EvaluationResults", []))
     except Exception as error:  # noqa: BLE001 - preflight must not crash
         return {"status": "error", "error_code": _code(error)}
     denied = sorted(
-        item["EvalActionName"]
-        for item in results
-        if item.get("EvalDecision") != "allowed"
+        (item for item in results if item.get("EvalDecision") != "allowed"),
+        key=lambda item: item["EvalActionName"],
+    )
+    missing = sorted(
+        {
+            key
+            for item in denied
+            for key in item.get("MissingContextValues", [])
+        }
     )
     return {
         "status": "ok",
         "allowed": len(results) - len(denied),
-        "denied": denied,
+        "denied": [item["EvalActionName"] for item in denied],
+        "explicit_deny": [
+            item["EvalActionName"]
+            for item in denied
+            if item.get("EvalDecision") == "explicitDeny"
+        ],
+        "missing_context_keys": missing,
     }
+
+
+def observed_allowed(result: dict[str, Any]) -> list[str]:
+    """List actions that real calls in this run proved were allowed."""
+    sections = {
+        **result["existing_issue32_resources"],
+        **result["possible_conflicts"],
+    }
+    seen = set()
+    for key, actions in OBSERVED_ACTIONS.items():
+        if sections.get(key, {}).get("status") in {"found", "not_found"}:
+            seen.update(actions)
+    for key, value in sections.items():
+        if key.startswith("bucket:") and value.get("status") == "found":
+            seen.update({"s3:GetBucketLocation", "s3:ListBucket"})
+        if key.startswith("iam_role:") and value.get("status") == "found":
+            seen.add("iam:ListAttachedRolePolicies")
+    return sorted(seen)
 
 
 def inventory(
@@ -303,6 +373,15 @@ def inventory(
         "simulated_principal": principal,
         "scan": simulate(iam, principal, SCAN_ACTIONS),
         "deploy": simulate(iam, principal, DEPLOY_ACTIONS),
+        # Same simulation as if the session had signed in with MFA, to
+        # show whether MFA-conditioned policies explain the denials.
+        "scan_with_mfa_context": simulate(
+            iam, principal, SCAN_ACTIONS, MFA_CONTEXT
+        ),
+        "deploy_with_mfa_context": simulate(
+            iam, principal, DEPLOY_ACTIONS, MFA_CONTEXT
+        ),
+        "observed_allowed_in_this_run": observed_allowed(result),
     }
     return result
 

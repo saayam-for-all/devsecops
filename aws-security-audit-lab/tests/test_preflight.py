@@ -80,7 +80,13 @@ def test_inventory_reports_existing_and_missing(fake_aws):
         "simulated_principal",
         "scan",
         "deploy",
+        "scan_with_mfa_context",
+        "deploy_with_mfa_context",
+        "observed_allowed_in_this_run",
     }
+    observed = result["permissions"]["observed_allowed_in_this_run"]
+    assert "s3:GetBucketLocation" in observed
+    assert "lambda:GetFunctionConfiguration" in observed
     # Nothing was created by the inventory itself.
     assert session.client("s3").list_buckets()["Buckets"] == before
 
@@ -100,3 +106,53 @@ def test_inventory_uses_only_read_operations():
                                   "attach", "detach", "tag", "start"}
     }
     assert writes == set()
+
+
+class FakeSimulationIam:
+    def __init__(self, results):
+        self.results = results
+        self.calls = []
+
+    def get_paginator(self, name):
+        assert name == "simulate_principal_policy"
+        return self
+
+    def paginate(self, **kwargs):
+        self.calls.append(kwargs)
+        return [{"EvaluationResults": self.results}]
+
+
+def test_simulate_explains_denials():
+    iam = FakeSimulationIam(
+        [
+            {"EvalActionName": "s3:ListAllMyBuckets",
+             "EvalDecision": "implicitDeny",
+             "MissingContextValues": ["aws:MultiFactorAuthPresent"]},
+            {"EvalActionName": "iam:ListUsers",
+             "EvalDecision": "explicitDeny"},
+            {"EvalActionName": "rds:DescribeDBInstances",
+             "EvalDecision": "allowed"},
+        ]
+    )
+    result = aws_preflight.simulate(
+        iam, "arn:aws:iam::1:user/u", ["a"], aws_preflight.MFA_CONTEXT
+    )
+    assert result["allowed"] == 1
+    assert result["denied"] == ["iam:ListUsers", "s3:ListAllMyBuckets"]
+    assert result["explicit_deny"] == ["iam:ListUsers"]
+    assert result["missing_context_keys"] == ["aws:MultiFactorAuthPresent"]
+    assert iam.calls[0]["ContextEntries"] == aws_preflight.MFA_CONTEXT
+
+
+def test_schedules_are_disabled_by_default():
+    from cfnlint.decode import decode
+    from pathlib import Path
+
+    template, _ = decode(
+        str(Path(__file__).resolve().parents[1] / "infra" / "template.yaml")
+    )
+    assert template["Parameters"]["ScheduleState"]["Default"] == "DISABLED"
+    assert template["Parameters"]["EnableGlueCrawler"]["Default"] == "false"
+    crawler = template["Resources"]["AuditPartitionCrawler"]["Properties"]
+    assert "Fn::If" in crawler["Schedule"]
+    assert crawler["Schedule"]["Fn::If"][0] == "ScheduleOn"

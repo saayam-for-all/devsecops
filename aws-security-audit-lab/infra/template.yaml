@@ -45,9 +45,13 @@ Parameters:
       DailySecurityAuditTrigger (12:00 UTC = 07:00 EST / 04:00 PST).
   ScheduleState:
     Type: String
-    Default: ENABLED
+    Default: DISABLED
     AllowedValues: [ENABLED, DISABLED]
-    Description: Set DISABLED to deploy without running on a schedule.
+    Description: >-
+      DISABLED (default) deploys without any schedule: the audit Lambda and
+      the optional crawler run only when invoked by hand. Set ENABLED only
+      after the issue owner approves the cut-over from the existing
+      DailySecurityAuditTrigger.
   AuditServices:
     Type: String
     Default: s3,iam,ec2,rds,lambda
@@ -142,6 +146,7 @@ Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
   CreateGlueDb: !Equals [!Ref CreateGlueDatabase, 'true']
   CreateCrawler: !Equals [!Ref EnableGlueCrawler, 'true']
+  ScheduleOn: !Equals [!Ref ScheduleState, 'ENABLED']
   HasAuditRegions: !Not [!Equals [!Ref AuditRegions, '']]
   HasReportKmsKey: !Not [!Equals [!Ref ReportKmsKeyArn, '']]
   EncryptNewTopic: !And
@@ -657,8 +662,10 @@ Resources:
         the table schema (defined in this template).
       Role: !GetAtt GlueCrawlerRole.Arn
       DatabaseName: !Ref GlueDatabaseName
-      Schedule:
-        ScheduleExpression: cron(30 13 * * ? *)
+      Schedule: !If
+        - ScheduleOn
+        - ScheduleExpression: cron(30 13 * * ? *)
+        - !Ref AWS::NoValue
       Targets:
         CatalogTargets:
           - DatabaseName: !Ref GlueDatabaseName

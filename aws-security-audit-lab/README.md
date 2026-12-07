@@ -149,8 +149,9 @@ sam deploy --stack-name saayam-security-audit `
   --parameter-overrides ScheduleState=DISABLED AlertEmail=you@example.org
 ```
 
-`ScheduleState=DISABLED` deploys everything without running it on a
-schedule. Switch it to `ENABLED` once a manual run looks right.
+`ScheduleState=DISABLED` (the default) deploys everything without running
+it on a schedule. Switch it to `ENABLED` only after a manual run looks
+right and the cut-over is approved.
 `--resolve-s3` lets SAM create its own artifact bucket. To use an existing
 one, pass `--s3-bucket <name>` instead.
 
@@ -194,7 +195,7 @@ workgroup and run the saved query `security-audit-latest-run-findings`.
 | Parameter | Default | Purpose |
 |---|---|---|
 | `ScheduleExpression` | `cron(0 12 * * ? *)` | 12:00 UTC daily, same as the existing trigger |
-| `ScheduleState` | `ENABLED` | `DISABLED` to deploy without a schedule |
+| `ScheduleState` | `DISABLED` | no schedule until approved; `ENABLED` turns on the daily run (and the crawler schedule, if enabled) |
 | `AuditServices` | `s3,iam,ec2,rds,lambda` | services to scan |
 | `AuditRegions` | empty, which means the stack region | regions for EC2/RDS/Lambda checks |
 | `UnusedAfterDays` / `MaxKeyAgeDays` | `90` / `90` | IAM key thresholds (`MaxKeyAgeDays=0` turns the rotation check off) |
