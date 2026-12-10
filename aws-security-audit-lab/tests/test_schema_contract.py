@@ -127,3 +127,25 @@ def test_lambda_environment_matches_handler_settings(template):
     documented = set(re.findall(r"``([A-Z_]+)``", handler.__doc__))
     assert set(env) <= documented
     assert {"REPORT_BUCKET", "AUDIT_REGIONS", "SNS_TOPIC_ARN"} <= set(env)
+
+
+def test_log_permissions_cover_streams_in_own_group_only(template):
+    role = template["Resources"]["AuditLambdaRole"]["Properties"]
+    write_policy = next(
+        policy for policy in role["Policies"]
+        if isinstance(policy, dict)
+        and policy.get("PolicyName") == "WriteAuditOutputs"
+    )
+    statement = next(
+        item for item in write_policy["PolicyDocument"]["Statement"]
+        if item["Sid"] == "WriteLambdaLogs"
+    )
+    assert sorted(statement["Action"]) == [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents",
+    ]
+    resource = statement["Resource"]["Fn::Sub"]
+    assert resource == (
+        "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}"
+        ":log-group:${AuditLogGroup}:*"
+    )

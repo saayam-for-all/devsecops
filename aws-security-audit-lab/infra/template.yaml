@@ -378,7 +378,9 @@ Resources:
                 Action:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                Resource: !Sub '${AuditLogGroup.Arn}'
+                # Explicit stream-level ARN. (GetAtt Arn already ends in
+                # ':*', so appending another ':*' to it would be wrong.)
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${AuditLogGroup}:*'
         - !If
           - EncryptNewTopic
           - PolicyName: UseAlertTopicKey
