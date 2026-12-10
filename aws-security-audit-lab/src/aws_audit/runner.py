@@ -8,6 +8,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
+from botocore.config import Config
+
 from .common import api_error
 from .ec2 import audit_ebs, audit_ec2
 from .iam import audit_iam, audit_iam_posture
@@ -29,6 +31,14 @@ AUDITORS = {
 GLOBAL_SERVICES = frozenset({"s3", "iam"})
 
 SCHEMA_VERSION = "1.3"
+
+# IAM in particular throttles bursts of per-user calls; standard-mode
+# retries back off and retry throttling errors instead of failing a check.
+CLIENT_CONFIG = Config(
+    retries={"max_attempts": 10, "mode": "standard"},
+    connect_timeout=10,
+    read_timeout=60,
+)
 
 
 def finding_id(item: dict[str, Any]) -> str:
@@ -56,12 +66,14 @@ def _run_service(
     max_key_age_days: int | None,
 ) -> list[dict[str, Any]]:
     # Module-level names are looked up at call time so tests can patch them.
-    client = session.client(service, region_name=region)
+    client = session.client(
+        service, region_name=region, config=CLIENT_CONFIG
+    )
     if service == "s3":
         return audit_s3(
             client,
             client_factory=lambda bucket_region: session.client(
-                "s3", region_name=bucket_region
+                "s3", region_name=bucket_region, config=CLIENT_CONFIG
             ),
         )
     if service == "iam":

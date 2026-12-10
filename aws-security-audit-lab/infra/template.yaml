@@ -78,14 +78,20 @@ Parameters:
   ExistingReportBucketName:
     Type: String
     Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    ConstraintDescription: must be empty or a valid S3 bucket name.
     Description: >-
       Name of an existing bucket for reports (for example the team's
       private bucket). Leave empty to create a new private bucket.
   ReportPrefix:
     Type: String
     Default: security-audit/
-    AllowedPattern: '^([A-Za-z0-9_.-]+/)*$'
-    Description: Key prefix for all audit objects; empty or ending in "/".
+    AllowedPattern: '^([A-Za-z0-9_.-]+/)+$'
+    ConstraintDescription: must be one or more folder names, each ending in "/".
+    Description: >-
+      Key prefix for all audit objects, ending in "/". It cannot be empty:
+      the Lambda's s3:PutObject permission is limited to this prefix, and an
+      empty prefix would let it write anywhere in a reused bucket.
   ReportRetentionDays:
     Type: Number
     Default: 365
@@ -94,18 +100,24 @@ Parameters:
   ReportKmsKeyArn:
     Type: String
     Default: ''
+    AllowedPattern: '^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$'
+    ConstraintDescription: must be empty or a KMS key ARN (not an alias).
     Description: >-
       Optional KMS key ARN for SSE-KMS on report objects. Empty = SSE-S3
       (AES256), which has no extra cost.
   ExistingAlertTopicArn:
     Type: String
     Default: ''
+    AllowedPattern: '^$|^arn:aws[a-z-]*:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]+$'
+    ConstraintDescription: must be empty or an SNS topic ARN.
     Description: >-
       ARN of an existing SNS topic (for example SecurityAuditAlerts).
       Leave empty to create a new topic.
   AlertEmail:
     Type: String
     Default: ''
+    AllowedPattern: '^$|^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: must be empty or an email address.
     Description: Optional email to subscribe (AWS sends a confirmation email).
   EncryptAlertTopic:
     Type: String
@@ -402,9 +414,7 @@ Resources:
               Statement:
                 - Sid: EncryptReportObjects
                   Effect: Allow
-                  Action:
-                    - kms:Encrypt
-                    - kms:GenerateDataKey*
+                  Action: kms:GenerateDataKey
                   Resource: !Ref ReportKmsKeyArn
           - !Ref AWS::NoValue
 

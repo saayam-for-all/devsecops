@@ -18,6 +18,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: aws-security-audit-lab
@@ -33,7 +34,7 @@ jobs:
           cache-dependency-path: aws-security-audit-lab/requirements-dev.txt
 
       - name: Install dependencies
-        run: pip install -r requirements-dev.txt aws-sam-cli
+        run: pip install -r requirements-dev.txt "aws-sam-cli>=1.100,<2.0"
 
       - name: Lint Python (flake8)
         run: flake8 .

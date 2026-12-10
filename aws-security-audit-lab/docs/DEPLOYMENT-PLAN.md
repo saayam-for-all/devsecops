@@ -5,7 +5,10 @@ No AWS resource has been created or changed. Every schedule in the
 template is off by default (`ScheduleState=DISABLED`, crawler disabled).
 
 Source: `scripts/aws_preflight.py`, read-only, run on 2026-12-07 01:59 UTC
-in us-east-1 with the contributor's `saayam-audit` profile (an IAM user).
+in us-east-1 with the contributor's `saayam-audit` profile (an IAM user),
+plus a read-only re-check of the two audit Lambda functions on
+2026-12-10. A request for temporary read-only access to EventBridge, SNS,
+Glue, Athena and QuickSight is pending.
 The raw output (`reports/aws-preflight.json`) contains the account ID and
 bucket contents, so it is shared only through the team's private
 channel, not in this repository.
@@ -17,7 +20,7 @@ channel, not in this repository.
 | Resource | Details observed |
 |----------|------------------|
 | Lambda `DailySecurityAudit` | python3.11, handler `audit_scan.lambda_handler`, timeout 120 s, last modified 2025-08-20 |
-| Lambda `S3_Daily_Audit` | Not mentioned in #32. Its name suggests it is the deployed S3 compliance function from #31; unconfirmed. |
+| Lambda `S3_Daily_Audit` | python3.14, timeout 60 s (confirmed 2026-12-10). Not mentioned in #32. Its name suggests it is the deployed S3 compliance function from #31; unconfirmed. |
 | IAM role `LambdaAuditRole` | attached policy: `SecurityAuditLambdaPolicy` |
 | IAM policy `SecurityAuditLambdaPolicy` | customer managed, exists |
 | IAM role `AWSGlueServiceRole-S3BucketScan` | attached: `AWSGlueServiceRole` and a crawler-generated S3 policy |
@@ -99,7 +102,7 @@ cause.
 | C4 | `SecurityAuditAlerts` settings unknown. | If it is KMS-encrypted, a new Lambda role cannot publish to it without a key-policy change, which is a change to a shared resource. | Mode A creates its own encrypted topic; current subscribers re-subscribe. |
 | C5 | Glue database contents unknown. | Table names could not be checked against what is already there. | Mode A creates its own `security_audit_findings_db`. In Mode B, the table prefix `security_audit_` avoids crawler-style names, but someone with Glue read access should check. |
 | C6 | Another contributor is working on #31/#32. srushtiiiiiiii posted on 2026-12-04 that an extension of issues 31 and 32 is due 2026-12-17. | Two parallel implementations. | Agree on scope on #32 before any deployment. |
-| C7 | This PR edits `s3securitycompliance.py` (lint and crash fixes only, separate commit). | May conflict with the #31 extension. | Drop that commit if requested. |
+| C7 | `s3securitycompliance.py` (#31) on `main` has 56 flake8 errors, so the repo-wide "Lint --flake8" check fails for every PR, this one included. | A red lint check on this PR that is not caused by this PR. This PR does **not** modify `s3securitycompliance.py`. | Fix it in a separate #31 PR, coordinated with the #31/#32 extension. |
 
 ## 4. Proposed deployment (after approvals)
 

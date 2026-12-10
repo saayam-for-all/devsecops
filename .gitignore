@@ -33,3 +33,12 @@ samconfig.toml
 
 # IDE
 .vscode/
+
+# Credentials and keys - never commit
+.aws/
+*.pem
+*.key
+*.p12
+credentials
+credentials.json
+.idea/

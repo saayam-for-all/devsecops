@@ -126,6 +126,12 @@ Git and share them only through approved channels.
 
 ## Deploy (requires approval from the account owner)
 
+**Status: not deployed.** Deployment is blocked until the administrator
+grants permissions and the project owners approve the plan in
+[docs/DEPLOYMENT-PLAN.md](docs/DEPLOYMENT-PLAN.md), which recommends
+Mode A with schedules disabled. Do not run `sam deploy` against the
+Saayam account before then.
+
 Start with the read-only preflight, then follow
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md):
 
@@ -170,9 +176,9 @@ sam deploy --stack-name saayam-security-audit `
 
 Check these first:
 
-* The Lambda writes with SSE-S3 (`AES256`). If the existing bucket's
-  policy requires SSE-KMS, the writes will be denied. Ask the bucket
-  owner.
+* The Lambda writes with SSE-S3 (`AES256`) by default. If the existing
+  bucket's policy requires SSE-KMS, pass `ReportKmsKeyArn=<key-arn>`; the
+  key policy must also allow the new Lambda role.
 * Lifecycle expiry applies only to a bucket this stack creates.
 * Retire or disable the old `DailySecurityAuditTrigger` once this stack is
   confirmed, or set `ScheduleState=DISABLED` here. Otherwise both will run.
@@ -183,8 +189,8 @@ Check these first:
 
 ```powershell
 aws lambda invoke --function-name saayam-security-audit-DailySecurityAudit `
-  --profile saayam-audit --region us-east-1 out.json
-Get-Content out.json
+  --profile saayam-audit --region us-east-1 reports/invoke-output.json
+Get-Content reports/invoke-output.json
 ```
 
 Then, in the Athena console, choose the `saayam-security-audit-security-audit`

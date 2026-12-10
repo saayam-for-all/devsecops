@@ -149,3 +149,12 @@ def test_log_permissions_cover_streams_in_own_group_only(template):
         "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}"
         ":log-group:${AuditLogGroup}:*"
     )
+
+
+def test_report_prefix_cannot_be_empty(template):
+    """An empty prefix would widen s3:PutObject to the whole bucket."""
+    pattern = template["Parameters"]["ReportPrefix"]["AllowedPattern"]
+    assert not re.fullmatch(pattern, "")
+    assert re.fullmatch(pattern, "security-audit/")
+    assert re.fullmatch(pattern, "audit/daily/")
+    assert not re.fullmatch(pattern, "security-audit")

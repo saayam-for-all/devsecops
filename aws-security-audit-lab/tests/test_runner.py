@@ -10,7 +10,8 @@ class FakeSession:
     def __init__(self):
         self.clients = {}
 
-    def client(self, service, region_name=None):
+    def client(self, service, region_name=None, config=None):
+        self.config = config
         self.clients.setdefault(service, Mock())
         self.clients[service].meta.region_name = region_name
         return self.clients[service]
@@ -137,3 +138,11 @@ def test_unexpected_auditor_bug_becomes_error_finding(monkeypatch):
     error = report["findings"][0]
     assert error["service"] == "rds" and error["status"] == "ERROR"
     assert error["evidence"]["error_code"] == "KeyError"
+
+
+def test_clients_use_retrying_config(monkeypatch):
+    session = FakeSession()
+    monkeypatch.setattr(runner, "audit_rds", lambda c: [])
+    run_audit(session, region="us-east-1", services=["rds"])
+    assert session.config is runner.CLIENT_CONFIG
+    assert runner.CLIENT_CONFIG.retries["mode"] == "standard"

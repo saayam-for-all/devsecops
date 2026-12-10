@@ -105,8 +105,8 @@ a SAM-managed artifact bucket (`aws-sam-cli-managed-default-*`); pass
 
 ```powershell
 aws lambda invoke --function-name saayam-security-audit-DailySecurityAudit `
-  --profile saayam-audit --region us-east-1 out.json
-Get-Content out.json
+  --profile saayam-audit --region us-east-1 reports/invoke-output.json
+Get-Content reports/invoke-output.json
 aws logs tail /aws/lambda/saayam-security-audit-DailySecurityAudit `
   --since 15m --profile saayam-audit --region us-east-1
 ```
