@@ -1,10 +1,9 @@
 # Deployment plan for approval (issue #32)
 
-Status: **not deployed. Blocked on permissions and contributor approvals.**
-No AWS resource has been created or changed. Every schedule in the
-template is off by default (`ScheduleState=DISABLED`, crawler disabled).
+Status: **not deployed. Read-only preflight and audit completed on 2026-12-17. Deployment remains blocked on project-owner approval and administrator-controlled deployment permissions.**
+No AWS resource has been created or changed by this implementation. The proposed stack's EventBridge schedule and Glue crawler remain disabled by default. The existing team Glue crawler is separately scheduled and must not be modified by this deployment.
 
-Source: `scripts/aws_preflight.py`, read-only, run on 2026-12-07 01:59 UTC
+Source: `scripts/aws_preflight.py`, read-only, run on 2026-12-17 01:36 UTC
 in us-east-1 with the contributor's `saayam-audit` profile (an IAM user),
 plus a read-only re-check of the two audit Lambda functions on
 2026-12-10. A request for temporary read-only access to EventBridge, SNS,
@@ -15,94 +14,130 @@ channel, not in this repository.
 
 ## 1. Preflight results
 
+Source: `scripts/aws_preflight.py`, read-only, run on **2026-12-17 01:36 UTC**
+in `us-east-1`. The raw output (`reports/aws-preflight.json`) contains the
+AWS account ID, caller ARN, and shared-bucket prefix information; do not
+commit that raw output to the repository.
+
 ### 1a. Confirmed to exist
 
 | Resource | Details observed |
 |----------|------------------|
-| Lambda `DailySecurityAudit` | python3.11, handler `audit_scan.lambda_handler`, timeout 120 s, last modified 2025-08-20 |
-| Lambda `S3_Daily_Audit` | python3.14, timeout 60 s (confirmed 2026-12-10). Not mentioned in #32. Its name suggests it is the deployed S3 compliance function from #31; unconfirmed. |
-| IAM role `LambdaAuditRole` | attached policy: `SecurityAuditLambdaPolicy` |
-| IAM policy `SecurityAuditLambdaPolicy` | customer managed, exists |
-| IAM role `AWSGlueServiceRole-S3BucketScan` | attached: `AWSGlueServiceRole` and a crawler-generated S3 policy |
-| S3 bucket `saayam-virginia-private` | us-east-1. Holds the existing `audit_findings/` and `athena-audit-query-results/` prefixes, plus many unrelated application prefixes, some of them sensitive. |
+| Lambda `DailySecurityAudit` | Python 3.11, handler `audit_scan.lambda_handler`, timeout 120 seconds; last modified 2025-08-20 |
+| Lambda `S3_Daily_Audit` | Found; its owner and exact relationship to Issue #31 still need confirmation |
+| IAM role `LambdaAuditRole` | Attached policy: `SecurityAuditLambdaPolicy` |
+| IAM policy `SecurityAuditLambdaPolicy` | Customer-managed policy, exists |
+| IAM role `AWSGlueServiceRole-S3BucketScan` | Attached policies: `AWSGlueServiceRole` and crawler-generated S3 policy |
+| SNS topic `SecurityAuditAlerts` | Found; one confirmed subscription; `KmsMasterKeyId` was null in the preflight response |
+| S3 bucket `saayam-virginia-private` | Found in `us-east-1`; it contains existing audit prefixes and unrelated application data, including sensitive data |
+| Glue database `security_audit_scans_db` | Found; contains table `findings` |
+| Glue crawler `SecurityAuditScanResultsCrawler` | Found; state `READY`; database `security_audit_scans_db`; schedule `cron(15 17 * * ? *)`, state `SCHEDULED` |
+| Athena | Workgroup `primary` found |
 
-### 1b. Confirmed absent
+### 1b. Named resources reported absent
 
 | Resource | Result |
 |----------|--------|
-| S3 bucket `saayam-security-audit-results` (named in the issue's applied solution; this plan does not use it) | S3 reported that the bucket does not exist. |
-| CloudFormation stack `saayam-security-audit` | not found |
-| Other CloudFormation stacks with "audit" in the name | none |
+| EventBridge rule `DailySecurityAuditTrigger` | Not found by the targeted lookup in `us-east-1` |
+| S3 bucket `saayam-security-audit-results` | Not found |
+| CloudFormation stack `saayam-security-audit` | Not found |
+| Other audit-related CloudFormation stacks | No matches returned |
+| Glue database `security_audit_findings_db` | Not found |
+| QuickSight account subscription | Not found |
 
-### 1c. Could not be verified (access denied)
+A targeted `not_found` result applies to the named resource and lookup scope. It does not prove that no differently named schedule, stack, or resource exists.
 
-These lookups were refused. **This is not evidence that the resources
-are missing.**
+### 1c. Inventory interpretation
 
-| Resource | Error |
-|----------|-------|
-| EventBridge rule `DailySecurityAuditTrigger` (schedule, state) | AccessDeniedException |
-| SNS topic `SecurityAuditAlerts` (encryption, subscriptions) | AuthorizationError |
-| Glue database `security_audit_scans_db` and its tables | AccessDeniedException |
-| Glue crawler `SecurityAuditScanResultsCrawler` | AccessDeniedException |
-| Glue database `security_audit_findings_db` (this stack's default name) | AccessDeniedException |
-| Athena workgroups | AccessDeniedException |
-| QuickSight subscription | AccessDeniedException |
-
-So it is still unknown whether the existing audit runs every day, whether
-the alert topic is encrypted, and which Glue tables already exist.
-
+- The existing `DailySecurityAudit` Lambda remains present. The specifically named `DailySecurityAuditTrigger` rule was not found; do not assume the existing Lambda is unscheduled without checking with its owner.
+- The existing Glue crawler is **scheduled** independently of this proposed SAM stack. Its schedule must not be disabled, changed, or replaced by this PR.
+- The existing SNS topic has one confirmed subscription. The preflight reported no configured KMS key for it. Do not alter or reuse this shared topic without its owner's approval.
+- The shared S3 bucket contains unrelated application data. Do not grant the proposed analytics components broad access to it.
+- The proposed stack's database name `security_audit_findings_db` was not found in the targeted lookup; the existing `security_audit_scans_db` is a separate database.
+- The raw preflight JSON and detailed resource inventory must remain outside the public repository.
 ## 2. Permission findings
 
 ### 2a. Policy simulation
 
-`iam:SimulatePrincipalPolicy` for the contributor's IAM user returned
-**0 of 18 scan actions allowed** and **0 of 27 deployment actions
-allowed**.
+The December 17 preflight's `iam:SimulatePrincipalPolicy` results reported:
 
-### 2b. The simulation contradicts real calls
+- Scan actions: 0 of 18 allowed.
+- Deployment actions: 0 of 27 allowed.
+- The same zero-allowed results were returned when the script repeated the simulation with MFA context.
+- The simulation output classified the tested actions as explicit denies.
 
-In the same run, real calls succeeded for actions the simulation marked
-as denied or did not test:
+### 2b. Direct API results differ from the simulation
 
-- `lambda:GetFunctionConfiguration` and `lambda:ListFunctions`
-- `s3:GetBucketLocation` and `s3:ListBucket`
-- `iam:ListAttachedRolePolicies` and `iam:ListPolicies`
-- `cloudformation:DescribeStacks` and `cloudformation:ListStacks`
+The read-only preflight successfully inspected the targeted Lambda, IAM, S3,
+SNS, Glue, EventBridge, Athena, and CloudFormation metadata described in
+Section 1. The live scanner also completed and produced 109 findings.
 
-The earlier read-only scan with the same profile also finished with zero
-API errors. The scanner calls `iam:ListUsers`, `ec2:DescribeInstances`
-and the other scan actions, so those were allowed in practice.
+However, the live scanner had one API error:
+`ec2:GetEbsEncryptionByDefault` returned `UnauthorizedOperation`.
 
-The most likely explanation is that the user's policies carry conditions
-the simulation was not given, for example
-`aws:MultiFactorAuthPresent`. A condition with no context value
-evaluates as not matched, which shows up as an implicit deny. Other
-possible causes are permissions granted outside the user's own policies.
-The preflight script now records the deny type and missing context keys,
-and repeats the simulation with MFA context. Re-run it to confirm the
-cause.
+The simulation and the successful direct API calls do not agree. Do not
+assume that all scan permissions or deployment permissions are available.
+An account administrator should review the effective identity policies,
+permissions boundaries, organization controls, and the simulation method.
+The EBS encryption lookup requires the specifically approved read-only
+permission if that check is to complete without error.
 
 ### 2c. Conclusions
 
-- **Reading and scanning:** works in practice for the services the
-  scanner uses. It does not work for EventBridge, SNS, Glue, Athena and
-  QuickSight metadata.
-- **Deploying:** no evidence that this user can deploy, and there should
-  not need to be. Deployment should be done by an administrator or
-  through a scoped deployment role (section 4).
+- **Read-only inventory:** the targeted December 17 resource lookups completed and returned the results recorded in Section 1.
+- **Security scan:** completed with one EC2 permission error. The report is useful as a snapshot, but the EBS encryption check is incomplete.
+- **Deployment:** the simulation reported no deployment actions allowed. Do not run `sam deploy` with the contributor profile. Deployment must be performed by an administrator or through an approved, scoped CloudFormation service role.
 
+### 2d. Latest audit snapshot - 2026-12-17
+
+The read-only scan covered S3, IAM, EC2, RDS, and Lambda in the selected
+account and region.
+
+| Metric | Result |
+|--------|-------:|
+| Total findings | 109 |
+| Critical | 0 |
+| High | 85 |
+| Medium | 23 |
+| Low | 0 |
+| Errors | 1 |
+| Non-compliant | 98 |
+| Review required | 10 |
+
+Findings by service: IAM 94, EC2 5, Lambda 9, and RDS 1. S3 produced no
+findings in this run. The 94 IAM findings are global; the other 15 findings
+are from `us-east-1`.
+
+Finding categories:
+
+| Check | Count | Severity / status |
+|-------|------:|-------------------|
+| IAM console users without MFA | 80 | High / Non-compliant |
+| IAM access keys not rotated | 10 | Medium / Non-compliant |
+| IAM unused access keys | 4 | Medium / Review required |
+| EC2 SSH exposed to the public internet | 3 | High / Non-compliant |
+| EC2 database port exposed | 1 | High / Non-compliant |
+| Lambda wildcard-principal policy statements | 5 | Medium / Review required |
+| Lambda deprecated runtimes | 4 | Medium / Non-compliant |
+| RDS publicly accessible flag | 1 | High / Review required |
+| EC2 EBS encryption lookup error | 1 | Error |
+
+These are scanner findings, not proof that each resource is exploitable.
+In particular, MFA, public-access flags, wildcard principals, and RDS
+public accessibility require validation against business requirements and
+effective access paths. Findings are recommendations for review, not
+automatic remediation. Do not include the raw December 17 report in Git:
+it contains internal usernames and resource identifiers.
 ## 3. Conflicts and risks
 
 | # | Conflict | Why it matters | Mitigation |
 |---|----------|----------------|------------|
-| C1 | `DailySecurityAudit` exists. Whether it is scheduled could not be verified. | A second daily audit would duplicate alerts and S3 data. | Deploy with `ScheduleState=DISABLED`. Only the owner decides whether the old trigger is retired. |
-| C2 | `S3_Daily_Audit` exists, probably from #31. | This stack also reports S3 Block Public Access and encryption, so S3 alerts could be duplicated. If `S3_Daily_Audit` remediates (`DRY_RUN=false`), findings here will clear after its fixes, which is expected. | Its owner confirms what it does. If needed, deploy with `AuditServices=iam,ec2,rds,lambda` to leave S3 to #31. |
+| C1 | Existing Lambda `DailySecurityAudit` is present, but the specifically named `DailySecurityAuditTrigger` rule was not found. Other schedules or trigger mechanisms have not been ruled out. | A duplicate function or schedule could create duplicate scans, alerts, or reports. | The existing Lambda owner confirms its trigger and cut-over plan. Keep this stack's schedule disabled. |
+| C2 | `S3_Daily_Audit` exists; its owner and relationship to Issue #31 still need confirmation. | This scanner also contains S3 checks, so responsibilities and alerts could overlap. | Coordinate with the #31 owner. If S3 remains owned by #31, use `AuditServices=iam,ec2,rds,lambda` only after confirming that scope with the project owners. |
 | C3 | `saayam-virginia-private` is a shared bucket holding unrelated, sensitive data. | Mode B writes reports there. Athena, the optional crawler and a future QuickSight connection would then need read access to that bucket. Granting QuickSight access to the whole bucket would expose unrelated data. | **Recommend Mode A** (dedicated private bucket). If Mode B is chosen, the bucket owner approves, and access is limited to the `security-audit/` prefix. |
-| C4 | `SecurityAuditAlerts` settings unknown. | If it is KMS-encrypted, a new Lambda role cannot publish to it without a key-policy change, which is a change to a shared resource. | Mode A creates its own encrypted topic; current subscribers re-subscribe. |
-| C5 | Glue database contents unknown. | Table names could not be checked against what is already there. | Mode A creates its own `security_audit_findings_db`. In Mode B, the table prefix `security_audit_` avoids crawler-style names, but someone with Glue read access should check. |
-| C6 | Another contributor is working on #31/#32. srushtiiiiiiii posted on 2026-12-04 that an extension of issues 31 and 32 is due 2026-12-17. | Two parallel implementations. | Agree on scope on #32 before any deployment. |
-| C7 | `s3securitycompliance.py` (#31) on `main` has 56 flake8 errors, so the repo-wide "Lint --flake8" check fails for every PR, this one included. | A red lint check on this PR that is not caused by this PR. This PR does **not** modify `s3securitycompliance.py`. | Fix it in a separate #31 PR, coordinated with the #31/#32 extension. |
+| C4 | Existing `SecurityAuditAlerts` topic was found with one confirmed subscription; the preflight reported `KmsMasterKeyId` as null. | Reusing or changing a shared notification topic could affect existing subscribers and security settings. | Do not modify or reuse it without owner approval. Mode A uses a separate topic with the encryption configured by this stack. |
+| C5 | Existing Glue database `security_audit_scans_db` contains table `findings`; its crawler is `READY` and has an active schedule. The proposed `security_audit_findings_db` name was not found. | Creating or scheduling another crawler against shared data could duplicate processing or alter shared analytics. | Keep this stack's Glue crawler disabled. Use a separate database only after owner approval; do not change the existing database or crawler. |
+| C6 | Issue comments recorded a #31/#32 extension with ETA 2026-12-17. | Parallel implementations may overlap. | Confirm the agreed ownership and scope with the contributors and issue coordinators before treating this PR as the complete resolution. |
 
 ## 4. Proposed deployment (after approvals)
 
@@ -116,9 +151,12 @@ sam deploy --stack-name saayam-security-audit `
   --parameter-overrides ScheduleState=DISABLED EnableGlueCrawler=false
 ```
 
-- `ScheduleState=DISABLED` is also the template default. The Lambda
-  runs only when invoked by hand. Turning on the schedule is a separate,
-  later change that needs approval (section 6).
+- `ScheduleState=DISABLED` is also the template default. The proposed
+  Lambda runs only when invoked manually. Enabling its schedule is a
+  separate later change requiring approval (section 6).
+- `EnableGlueCrawler=false` keeps this stack's crawler disabled. The
+  existing team's Glue crawler has its own active schedule and must not
+  be modified by this deployment.
 - `--role-arn` lets CloudFormation create the IAM role, KMS key and other
   resources with a service role the administrator controls. The deployer
   then needs only CloudFormation access and `iam:PassRole` on that one
@@ -192,7 +230,7 @@ service role (preferred), not to the contributor's IAM user.
 |-----|----------|
 | @praveen3599 (built the console pipeline and `DailySecurityAudit`) | Mode A or Mode B. Whether `DailySecurityAudit` and `DailySecurityAuditTrigger` stay. The cut-over date before any schedule is enabled. |
 | Owner of `S3_Daily_Audit` (to be identified, likely the #31 implementer) | What the function does, and whether this stack should skip S3 checks (C2). |
-| @srushtiiiiiiii | Scope split with the #31/#32 extension due 12/17 (C6, C7). |
+| @srushtiiiiiiii | Scope split with the #31/#32 extension (C6). |
 | Issue coordinators (@anisha2207) | Confirm ownership and that this PR's scope is wanted. |
 | AWS account administrator (access requests go through the team's access hub) | Grant 5a. Deploy, or create the CloudFormation service role and grant 5b. |
 | Owner of `saayam-virginia-private` | Only if Mode B is chosen (C3). |
@@ -200,12 +238,13 @@ service role (preferred), not to the contributor's IAM user.
 
 ## 7. Checklist
 
-- [ ] 5a read permissions granted. Preflight re-run with no AccessDenied
-      in section 1c, and the deny cause in 2b confirmed.
-- [ ] @praveen3599 agrees on the mode and the cut-over plan
-- [ ] `S3_Daily_Audit` owner confirms the S3 overlap decision
-- [ ] Scope agreed with the #31/#32 extension
-- [ ] Administrator deploys with `ScheduleState=DISABLED`, or grants 5b
-      through a CloudFormation service role
-- [ ] Manual invocation verified (`DEPLOYMENT.md`, step 4)
-- [ ] Separate approval to set `ScheduleState=ENABLED`
+- [x] Read-only preflight rerun on 2026-12-17; targeted inventory results recorded in section 1.
+- [ ] Administrator reviews the policy-simulation discrepancy and the denied `ec2:GetEbsEncryptionByDefault` check.
+- [ ] Review and validate the 109 scan findings with the relevant resource owners; no automatic remediation.
+- [ ] @praveen3599 confirms the existing Lambda trigger status, deployment mode, and cut-over plan.
+- [ ] Owner of `S3_Daily_Audit` confirms its scope and the S3 overlap decision.
+- [ ] Confirm scope split with the #31/#32 contributors and issue coordinators.
+- [ ] Administrator approves and performs any deployment through a scoped CloudFormation service role.
+- [ ] Keep the proposed EventBridge schedule and Glue crawler disabled until separately approved.
+- [ ] Verify a manual invocation after an approved deployment.
+- [ ] Obtain separate approval before enabling any schedule or QuickSight subscription.
