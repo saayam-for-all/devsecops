@@ -1,0 +1,11 @@
+# Local audit output contains account metadata - never commit it
+reports/
+out.json
+response.json
+# SAM build output and local deployment settings
+.aws-sam/
+samconfig.toml
+*.zip
+# Local environment files
+.env
+.env.*
